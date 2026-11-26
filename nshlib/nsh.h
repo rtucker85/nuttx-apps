@@ -641,6 +641,9 @@ struct nsh_parser_s
   bool     np_redir_out; /* true: Output from the last command was re-directed */
   bool     np_redir_in;  /* true: Input from the last command was re-directed */
   bool     np_redir_err; /* true: Error from the last command was re-directed */
+#ifdef CONFIG_NSH_PIPELINE
+  bool     np_pipe;      /* true: The command is a stage of a pipeline */
+#endif
   int      np_status;    /* Exit status of the last command */
   pid_t    np_lastpid;   /* Pid of the last background command */
 #ifdef NSH_HAVE_VARS
