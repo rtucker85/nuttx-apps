@@ -29,6 +29,8 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include <ctype.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +51,9 @@
 #define GREP_F_RECURSE (1u << 3)   /* -r: recurse into directories   */
 #define GREP_F_NAME    (1u << 4)   /* -H: always print filename      */
 #define GREP_F_NONAME  (1u << 5)   /* -h: never print filename       */
+#define GREP_F_COUNT   (1u << 6)   /* -c: print only a count         */
+#define GREP_F_QUIET   (1u << 7)   /* -q: print nothing, exit status */
+#define GREP_F_WORD    (1u << 8)   /* -w: match whole words only     */
 
 #define GREP_LINE_MAX  512
 
@@ -56,12 +61,55 @@
  * Private Functions
  ****************************************************************************/
 
+static bool grep_isword(char c)
+{
+  return isalnum((unsigned char)c) || c == '_';
+}
+
+/* Return true if the line matches.  With -w a match only counts if it is
+ * not part of a longer word; otherwise look again one character on.
+ */
+
+static bool grep_match(FAR const regex_t *re, FAR const char *line,
+                       unsigned int flags)
+{
+  FAR const char *p = line;
+  int eflags = 0;
+  regmatch_t m;
+
+  if (!(flags & GREP_F_WORD))
+    {
+      return regexec(re, line, 0, NULL, 0) == 0;
+    }
+
+  while (regexec(re, p, 1, &m, eflags) == 0)
+    {
+      FAR const char *start = p + m.rm_so;
+      FAR const char *end   = p + m.rm_eo;
+
+      if ((start == line || !grep_isword(start[-1])) && !grep_isword(*end))
+        {
+          return true;
+        }
+
+      if (*start == '\0')
+        {
+          break;
+        }
+
+      p      = start + 1;
+      eflags = REG_NOTBOL;
+    }
+
+  return false;
+}
+
 static int grep_stream(FILE *in, FAR const char *label,
                        FAR const regex_t *re, unsigned int flags)
 {
   char line[GREP_LINE_MAX];
   unsigned long lineno = 0;
-  int matched = 0;
+  unsigned long count = 0;
 
   while (fgets(line, sizeof(line), in) != NULL)
     {
@@ -75,15 +123,26 @@ static int grep_stream(FILE *in, FAR const char *label,
 
       lineno++;
 
-      hit = (regexec(re, line, 0, NULL, 0) == 0);
+      hit = grep_match(re, line, flags);
       if (flags & GREP_F_INVERT)
         {
           hit = !hit;
         }
 
-      if (hit)
+      if (!hit)
         {
-          matched = 1;
+          continue;
+        }
+
+      count++;
+
+      if (flags & GREP_F_QUIET)
+        {
+          break;
+        }
+
+      if (!(flags & GREP_F_COUNT))
+        {
           if (label != NULL && !(flags & GREP_F_NONAME))
             {
               printf("%s:", label);
@@ -98,7 +157,17 @@ static int grep_stream(FILE *in, FAR const char *label,
         }
     }
 
-  return matched ? 0 : 1;
+  if ((flags & (GREP_F_COUNT | GREP_F_QUIET)) == GREP_F_COUNT)
+    {
+      if (label != NULL && !(flags & GREP_F_NONAME))
+        {
+          printf("%s:", label);
+        }
+
+      printf("%lu\n", count);
+    }
+
+  return count > 0 ? 0 : 1;
 }
 
 static int grep_file(FAR const char *path, FAR const regex_t *re,
@@ -227,6 +296,18 @@ int main(int argc, FAR char **argv)
               case 'h':
                 flags |= GREP_F_NONAME;
                 break;
+              case 'c':
+                flags |= GREP_F_COUNT;
+                break;
+              case 'q':
+                flags |= GREP_F_QUIET;
+                break;
+              case 'w':
+                flags |= GREP_F_WORD;
+                break;
+              case 'E':
+                cflags |= REG_EXTENDED;
+                break;
               default:
                 fprintf(stderr, "grep: invalid option -%c\n", *p);
                 return 2;
@@ -236,7 +317,8 @@ int main(int argc, FAR char **argv)
 
   if (idx >= argc)
     {
-      fprintf(stderr, "usage: grep [-invrHh] <pattern> [<file>...]\n");
+      fprintf(stderr,
+              "usage: grep [-EcinqrvwHh] <pattern> [<file>...]\n");
       return 2;
     }
 
@@ -245,6 +327,13 @@ int main(int argc, FAR char **argv)
   if (flags & GREP_F_ICASE)
     {
       cflags |= REG_ICASE;
+    }
+
+  /* -w needs to know where each match is */
+
+  if (flags & GREP_F_WORD)
+    {
+      cflags &= ~REG_NOSUB;
     }
 
   err = regcomp(&re, pattern, cflags);
@@ -298,6 +387,13 @@ int main(int argc, FAR char **argv)
           if (r == 0)
             {
               rc = 0;
+
+              /* -q: one match anywhere settles the exit status */
+
+              if (flags & GREP_F_QUIET)
+                {
+                  break;
+                }
             }
         }
     }
