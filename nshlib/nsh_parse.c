@@ -2853,7 +2853,7 @@ static int nsh_parse_command(FAR struct nsh_vtbl_s *vtbl, FAR char *cmdline)
           sh_argv[2] = sh_arg2;
           sh_argv[3] = NULL;
 
-          ret = pipe2(pipefd, 0);
+          ret = pipe2(pipefd, O_CLOEXEC);
           if (ret < 0)
             {
               lib_put_tempbuffer(sh_arg2);
@@ -2867,10 +2867,12 @@ static int nsh_parse_command(FAR struct nsh_vtbl_s *vtbl, FAR char *cmdline)
 
           bg_save = vtbl->np.np_bg;
           vtbl->np.np_bg = true;
+          vtbl->np.np_pipe = true;
 
           ret = nsh_execute(vtbl, 4, sh_argv, &param);
           lib_put_tempbuffer(sh_arg2);
 
+          vtbl->np.np_pipe = false;
           vtbl->np.np_bg = bg_save;
 
           if (param.fd_in != -1)

@@ -374,8 +374,19 @@ int nsh_fileapp(FAR struct nsh_vtbl_s *vtbl, FAR const char *cmd,
           struct sched_param sched;
 
           vtbl->np.np_lastpid = pid;
-          sched_getparam(pid, &sched);
-          nsh_output(vtbl, "%s [%d:%d]\n", cmd, pid, sched.sched_priority);
+
+          /* Report the job, but not for a pipeline stage: that is part
+           * of the command line the user is waiting on.
+           */
+
+#ifdef CONFIG_NSH_PIPELINE
+          if (!vtbl->np.np_pipe)
+#endif
+            {
+              sched_getparam(pid, &sched);
+              nsh_output(vtbl, "%s [%d:%d]\n", cmd, pid,
+                         sched.sched_priority);
+            }
 
           /* Backgrounded commands always 'succeed' as long as we can start
            * them.
