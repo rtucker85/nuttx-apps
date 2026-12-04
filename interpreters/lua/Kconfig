@@ -47,9 +47,11 @@ config INTERPRETERS_LUA_VERSION
 config INTERPRETERS_LUA_CORELIBS
 	bool "Load core Lua modules"
 	default y
-	select SYSTEM_SYSTEM
+	select SYSTEM_SYSTEM if NSH_LIBRARY
 	---help---
 		Load core Lua modules like "os", "string", and "table".
+		Without the NSH library there is no system(): os.execute()
+		then reports that no shell is available.
 
 config INTERPRETERS_LUA_PATH
 	string "Lua modules search path"

@@ -47,6 +47,12 @@ CSRCS        += nuttx_linit.c
 CFLAGS += -DLUA_MAXINPUT=$(CONFIG_INTERPRETERS_LUA_IOBUFSIZE)
 CFLAGS += -DLUA_PROGNAME=\"$(PROGNAME)\"
 
+# No system(): os.execute() reports no shell
+
+ifneq ($(CONFIG_SYSTEM_SYSTEM),y)
+CFLAGS += '-Dl_system(cmd)=((cmd)==NULL?0:-1)'
+endif
+
 ifeq ($(CONFIG_INTERPRETERS_LUA_32BITS),y)
 CFLAGS += -DLUA_32BITS
 endif

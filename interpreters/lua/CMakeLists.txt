@@ -51,6 +51,10 @@ if(CONFIG_INTERPRETERS_LUA)
 
   set(CFLAGS -DLUA_MAXINPUT=${CONFIG_INTERPRETERS_LUA_IOBUFSIZE}
              -DLUA_PROGNAME=\"lua\")
+  if(NOT CONFIG_SYSTEM_SYSTEM)
+    # No system(): os.execute() reports no shell
+    list(APPEND CFLAGS "-Dl_system(cmd)=((cmd)==NULL?0:-1)")
+  endif()
   if(CONFIG_INTERPRETERS_LUA_32BITS)
     list(APPEND CFLAGS -DLUA_32BITS)
   endif()
