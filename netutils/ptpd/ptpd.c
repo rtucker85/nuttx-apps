@@ -607,6 +607,53 @@ static int ptp_adjtime(FAR struct ptp_state_s *state, int64_t delta_ns,
     }
 }
 
+/* Convert a CLOCK_REALTIME time stamp, taken a short while ago, to the
+ * time of the clock that ptpd disciplines: the clock and CLOCK_REALTIME
+ * are read together (PTP_SYS_OFFSET_PRECISE if the clock has it, else
+ * one after the other) and the age of the time stamp is subtracted from
+ * the clock.  The two clocks' rates differ by ppm at most, which over the
+ * age of a time stamp (microseconds to milliseconds) is nanoseconds.
+ */
+
+static void ptp_realtime_to_clock(FAR struct ptp_state_s *state,
+                                  FAR struct timespec *ts)
+{
+  struct timespec clock_now;
+  struct timespec real_now;
+  struct timespec age;
+
+  if (state->clockid == CLOCK_REALTIME)
+    {
+      return;
+    }
+
+#ifdef PTP_SYS_OFFSET_PRECISE
+  if ((state->clockid & CLOCK_MASK) == CLOCK_FD)
+    {
+      struct ptp_sys_offset_precise off;
+
+      if (ioctl(state->clockid >> CLOCK_SHIFT, PTP_SYS_OFFSET_PRECISE,
+                (unsigned long)&off) == 0)
+        {
+          clock_now.tv_sec  = off.device.sec;
+          clock_now.tv_nsec = off.device.nsec;
+          real_now.tv_sec   = off.sys_realtime.sec;
+          real_now.tv_nsec  = off.sys_realtime.nsec;
+          goto convert;
+        }
+    }
+#endif
+
+  clock_gettime(CLOCK_REALTIME, &real_now);
+  ptp_gettime(state, &clock_now);
+
+#ifdef PTP_SYS_OFFSET_PRECISE
+convert:
+#endif
+  clock_timespec_subtract(&real_now, ts, &age);
+  clock_timespec_subtract(&clock_now, &age, ts);
+}
+
 /* Get timestamp of latest received packet */
 
 static int ptp_getrxtime(FAR struct ptp_state_s *state,
@@ -615,12 +662,12 @@ static int ptp_getrxtime(FAR struct ptp_state_s *state,
 {
   FAR struct cmsghdr *cmsg;
 
-  /* Get hardware or kernel timestamp if available */
-
-  if (!state->config->hardware_ts)
-    {
-      return ptp_gettime(state, ts);
-    }
+  /* Get the hardware or kernel timestamp if available.  Without hardware
+   * timestamps the kernel's is the software timestamp the stack took in
+   * CLOCK_REALTIME when the packet was received: much closer to the time
+   * of arrival than reading the clock here, after this task has been
+   * scheduled.
+   */
 
   for_each_cmsghdr(cmsg, rxhdr)
     {
@@ -629,6 +676,13 @@ static int ptp_getrxtime(FAR struct ptp_state_s *state,
           cmsg->cmsg_len == CMSG_LEN(sizeof(struct timespec)))
         {
           memcpy(ts, CMSG_DATA(cmsg), sizeof(*ts));
+
+          if (!state->config->hardware_ts &&
+              (ts->tv_sec > 0 || ts->tv_nsec > 0))
+            {
+              ptp_realtime_to_clock(state, ts);
+              return OK;
+            }
 
           /* Sanity-check the value */
 
@@ -642,6 +696,11 @@ static int ptp_getrxtime(FAR struct ptp_state_s *state,
               return OK;
             }
         }
+    }
+
+  if (!state->config->hardware_ts)
+    {
+      return ptp_gettime(state, ts);
     }
 
   ptpwarn("CONFIG_NET_TIMESTAMP enabled but did not get packet timestamp\n");
@@ -789,16 +848,17 @@ static int ptp_initialize_state(FAR struct ptp_state_s *state)
         }
     }
 
-  if (state->config->hardware_ts)
-    {
-      ret = setsockopt(state->event_socket, SOL_SOCKET, SO_TIMESTAMPNS,
-                       &arg, sizeof(arg));
+  /* Hardware timestamps, or the stack's software timestamps of received
+   * packets (taken in CLOCK_REALTIME when the packet is received, before
+   * it waits for this task to read it: see ptp_getrxtime()).
+   */
 
-      if (ret < 0)
-        {
-          ptperr("Failed to enable SO_TIMESTAMPNS: %s\n", strerror(errno));
-          goto errout;
-        }
+  ret = setsockopt(state->event_socket, SOL_SOCKET, SO_TIMESTAMPNS,
+                   &arg, sizeof(arg));
+  if (ret < 0 && state->config->hardware_ts)
+    {
+      ptperr("Failed to enable SO_TIMESTAMPNS: %s\n", strerror(errno));
+      goto errout;
     }
 
   /* Query timestamping capabilities.  Hardware TX timestamps are only
