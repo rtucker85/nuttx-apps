@@ -92,6 +92,14 @@
 #  define PTP_OUTLIER_MAX_CONSECUTIVE 8
 #endif
 
+/* A client whose selected source sent no Sync for this long is in
+ * holdover: a PTP clock then runs on at the averaged drift rate instead of
+ * the last frequency, which carries the last phase correction too.  The
+ * daemon wakes at least this often to notice.
+ */
+
+#define PTP_HOLDOVER_MS             2000
+
 /****************************************************************************
  * Private Types
  ****************************************************************************/
@@ -161,6 +169,18 @@ struct ptp_state_s
   long drift_ppb;
   bool clock_initialized;                  /* Clock set from the first sample */
   bool has_last_delta;
+  bool holdover;                           /* No Sync for PTP_HOLDOVER_MS */
+
+  /* A PTP clock (CLOCK_FD) keeps the frequency it is given until the next
+   * clock_adjtime(): freq_ppb since freq_since (the clock's time), plus
+   * freq_applied_ns of phase from earlier frequencies since
+   * last_delta_timestamp.  max_ppb is the largest frequency it takes.
+   */
+
+  long freq_ppb;
+  struct timespec freq_since;
+  int64_t freq_applied_ns;
+  int64_t max_ppb;
 #if CONFIG_NETUTILS_PTPD_OUTLIER_THRESHOLD_NS > 0
   int64_t delta_hist[PTP_OUTLIER_HISTORY];
   unsigned int delta_hist_count;
@@ -559,6 +579,50 @@ static int ptp_settime(FAR struct ptp_state_s *state,
   return clock_settime(state->clockid, ts);
 }
 
+/* Phase that the frequencies given to a PTP clock added from
+ * last_delta_timestamp until the clock's time ts.
+ */
+
+static int64_t ptp_freq_applied(FAR struct ptp_state_s *state,
+                                FAR const struct timespec *ts)
+{
+  int64_t dt = timespec_delta_ns(ts, &state->freq_since);
+
+  /* Split, so that the product cannot overflow over a long interval */
+
+  return state->freq_applied_ns +
+         dt / NSEC_PER_SEC * state->freq_ppb +
+         dt % NSEC_PER_SEC * state->freq_ppb / NSEC_PER_SEC;
+}
+
+/* Restart the accounting at the clock's time ts */
+
+static void ptp_freq_rebase(FAR struct ptp_state_s *state,
+                            FAR const struct timespec *ts)
+{
+  state->freq_applied_ns = 0;
+  state->freq_since      = *ts;
+}
+
+/* Set the frequency of a PTP clock, in ppb */
+
+static int ptp_setfreq(FAR struct ptp_state_s *state, int64_t ppb)
+{
+  struct timespec now;
+  struct timex buf;
+
+  ptp_gettime(state, &now);
+  state->freq_applied_ns = ptp_freq_applied(state, &now);
+  state->freq_since      = now;
+  state->freq_ppb        = ppb;
+
+  memset(&buf, 0, sizeof(buf));
+  buf.freq = ppb * 65536 / 1000;
+  buf.modes = ADJ_FREQUENCY;
+
+  return clock_adjtime(state->clockid, &buf);
+}
+
 /* Smoothly adjust timestamp. */
 
 static int ptp_adjtime(FAR struct ptp_state_s *state, int64_t delta_ns,
@@ -575,10 +639,8 @@ static int ptp_adjtime(FAR struct ptp_state_s *state, int64_t delta_ns,
     }
   else
     {
-      struct timex buf;
       int64_t hw_ppb;
-      const int64_t slew_limit_ppb =
-        CONFIG_CLOCK_ADJTIME_SLEWLIMIT_PPM * 1000;
+      const int64_t slew_limit_ppb = state->max_ppb;
 
       /* delta_ns passed here is adjustment_ns, which already
        * combines frequency drift and current phase error clamped
@@ -599,11 +661,7 @@ static int ptp_adjtime(FAR struct ptp_state_s *state, int64_t delta_ns,
           hw_ppb = -slew_limit_ppb;
         }
 
-      memset(&buf, 0, sizeof(buf));
-      buf.freq = hw_ppb * 65536 / 1000;
-      buf.modes = ADJ_FREQUENCY;
-
-      return clock_adjtime(state->clockid, &buf);
+      return ptp_setfreq(state, hw_ppb);
     }
 }
 
@@ -707,6 +765,40 @@ static int ptp_getrxtime(FAR struct ptp_state_s *state,
   return ERROR;
 }
 
+/* Holdover: a PTP clock that got no Sync from its source for
+ * PTP_HOLDOVER_MS runs on at the averaged drift rate.  The last frequency
+ * it was given also corrects the phase error of the last Sync, which
+ * would keep adding up while there is nothing to correct it.
+ */
+
+static void ptp_check_holdover(FAR struct ptp_state_s *state)
+{
+  struct timespec time_now;
+  struct timespec delta;
+
+  if (state->holdover || !state->has_last_delta ||
+      (state->clockid & CLOCK_MASK) != CLOCK_FD)
+    {
+      return;
+    }
+
+  clock_gettime(CLOCK_MONOTONIC, &time_now);
+  clock_timespec_subtract(&time_now, &state->last_received_sync, &delta);
+  if (timespec_to_ms(&delta) < PTP_HOLDOVER_MS)
+    {
+      return;
+    }
+
+  state->holdover = true;
+  ptpwarn("No Sync for %d ms, holdover at %ld ppb\n",
+          PTP_HOLDOVER_MS, state->drift_ppb);
+
+  if (ptp_setfreq(state, state->drift_ppb) < 0)
+    {
+      ptperr("Holdover frequency not set: %d\n", errno);
+    }
+}
+
 /* Unsubscribe multicast and destroy sockets */
 
 static int ptp_destroy_state(FAR struct ptp_state_s *state)
@@ -763,6 +855,24 @@ static int ptp_initialize_state(FAR struct ptp_state_s *state)
     {
       ptperr("Invalid clockid %d for ptp daemon\n", state->clockid);
       return ERROR;
+    }
+
+  /* The largest frequency adjustment: the slew limit, or the PTP clock's
+   * own limit if that is smaller (clock_adjtime() refuses more).
+   */
+
+  state->max_ppb = (int64_t)CONFIG_CLOCK_ADJTIME_SLEWLIMIT_PPM * 1000;
+  if ((state->clockid & CLOCK_MASK) == CLOCK_FD)
+    {
+      struct ptp_clock_caps caps;
+
+      memset(&caps, 0, sizeof(caps));
+      if (ioctl(state->clockid >> CLOCK_SHIFT, PTP_CLOCK_GETCAPS,
+                (unsigned long)&caps) == 0 &&
+          caps.max_adj > 0 && caps.max_adj < state->max_ppb)
+        {
+          state->max_ppb = caps.max_adj;
+        }
     }
 
   /* Create sockets */
@@ -1710,6 +1820,8 @@ static int ptp_update_local_clock(FAR struct ptp_state_s *state,
 
       /* Reinitialize drift adjustment parameters */
 
+      ptp_freq_rebase(state, &new_time);
+      state->holdover = false;
       state->last_delta_timestamp = new_time;
       state->last_delta_ns = 0;
       state->last_adjtime_ns = 0;
@@ -1745,10 +1857,19 @@ static int ptp_update_local_clock(FAR struct ptp_state_s *state,
       int64_t adjustment_ns;
       int32_t drift32;
       const int64_t max_adjust_ns =
-        (int64_t)CONFIG_CLOCK_ADJTIME_SLEWLIMIT_PPM *
-        CONFIG_CLOCK_ADJTIME_PERIOD_NS / NSEC_PER_MSEC;
+        state->max_ppb * CONFIG_CLOCK_ADJTIME_PERIOD_NS / NSEC_PER_SEC;
+      int64_t applied_ns = state->last_adjtime_ns;
 
 #if CONFIG_NETUTILS_PTPD_OUTLIER_THRESHOLD_NS > 0
+      /* After a gap the history no longer says where the phase is */
+
+      if (state->holdover)
+        {
+          state->delta_hist_count = 0;
+          state->delta_hist_next  = 0;
+          state->outlier_count    = 0;
+        }
+
       if (ptp_is_outlier(state, delta_ns))
         {
           ptpwarn("Discarding outlier sample: delta %" PRId64 " ns\n",
@@ -1756,6 +1877,16 @@ static int ptp_update_local_clock(FAR struct ptp_state_s *state,
           return OK;
         }
 #endif
+
+      /* A PTP clock ran at the frequencies it was given for the whole
+       * interval, which after a gap in the Syncs is not the one
+       * adjustment period last_adjtime_ns assumes.
+       */
+
+      if ((state->clockid & CLOCK_MASK) == CLOCK_FD)
+        {
+          applied_ns = ptp_freq_applied(state, local_timestamp);
+        }
 
       if (!state->has_last_delta)
         {
@@ -1780,7 +1911,7 @@ static int ptp_update_local_clock(FAR struct ptp_state_s *state,
                */
 
               drift_ppb = (delta_ns - state->last_delta_ns +
-                           state->last_adjtime_ns) * MSEC_PER_SEC
+                           applied_ns) * MSEC_PER_SEC
                           / interval_ms;
             }
           else
@@ -1848,8 +1979,14 @@ static int ptp_update_local_clock(FAR struct ptp_state_s *state,
 
       state->last_delta_ns = delta_ns;
       state->last_delta_timestamp = *local_timestamp;
+      ptp_freq_rebase(state, local_timestamp);
       state->last_adjtime_ns = adjustment_ns;
       state->has_last_delta = true;
+      if (state->holdover)
+        {
+          ptpinfo("Holdover ended\n");
+          state->holdover = false;
+        }
 
       ptpinfo("Delta: %+lld ns, adjustment %+lld ns, drift rate %+lld ppb\n",
               (long long)delta_ns,
@@ -2660,7 +2797,8 @@ int ptpd_start(FAR const struct ptpd_config_s *config)
 
   if (config->client_only)
     {
-      timeout = CONFIG_NETUTILS_PTPD_TIMEOUT_MS;
+      timeout = CONFIG_NETUTILS_PTPD_TIMEOUT_MS < PTP_HOLDOVER_MS / 2 ?
+                CONFIG_NETUTILS_PTPD_TIMEOUT_MS : PTP_HOLDOVER_MS / 2;
     }
   else
     {
@@ -2764,6 +2902,7 @@ int ptpd_start(FAR const struct ptpd_config_s *config)
         }
 
       ptp_periodic_send(state);
+      ptp_check_holdover(state);
 
       state->selected_source_valid = is_selected_source_valid(state);
       ptp_set_stats(state);
